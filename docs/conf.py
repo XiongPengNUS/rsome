@@ -6,9 +6,12 @@
 # -- Project information -----------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
+import json
 import subprocess
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
+from urllib.request import urlopen
 
 project = 'RSOME'
 copyright = '2026, Zhi Chen, Melvyn Sim, Peng Xiong'
@@ -73,7 +76,25 @@ def last_commit_label():
         return "Last commit date unavailable"
 
 
-myst_substitutions = {"last_commit": last_commit_label()}
+def pypi_release():
+    """Use the first upload of the current PyPI release, in UTC."""
+    try:
+        with urlopen("https://pypi.org/pypi/rsome/json", timeout=10) as response:
+            data = json.load(response)
+        uploaded = min(datetime.fromisoformat(file["upload_time_iso_8601"])
+                       for file in data["urls"])
+        return data["info"]["version"], uploaded.strftime("Released on %d %b, %Y")
+    except (OSError, HTTPException, ValueError, KeyError, TypeError):
+        # Keep the card useful without claiming a release date we cannot verify.
+        return "on PyPI", "View release details"
+
+
+pypi_version, pypi_date = pypi_release()
+myst_substitutions = {
+    "last_commit": last_commit_label(),
+    "pypi_version": pypi_version,
+    "pypi_date": pypi_date,
+}
 myst_enable_extensions = [
     "substitution",
     "colon_fence",

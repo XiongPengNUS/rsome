@@ -9,6 +9,9 @@ on:
       - 'docs/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
+  schedule:
+    # Refresh PyPI metadata even when a release follows the last push.
+    - cron: '17 3 * * *'
 
 permissions:
   contents: read
