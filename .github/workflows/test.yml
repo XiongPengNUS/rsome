@@ -6,8 +6,12 @@ name: tests
 on:
   push:
     branches: [ master ]
+    paths:
+      - 'rsome/**'
   pull_request:
     branches: [ master ]
+    paths:
+      - 'rsome/**'
 
 jobs:
   build:
