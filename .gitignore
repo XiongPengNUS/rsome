@@ -1,0 +1,22 @@
+# macOS and notebooks
+.DS_Store
+.ipynb_checkpoints/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Test and coverage output
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+lp_test.lp
+
+# Documentation and package builds
+_build/
+build/
+dist/
+*.egg-info/

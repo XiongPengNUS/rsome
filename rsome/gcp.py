@@ -1,639 +1,1446 @@
-from .lp import Affine, CvxConstr, PCvxConstr, ExpConstr, KLConstr, LMIConstr, IPCone
-from .lp import def_sol, Solution
-from .lp import rstack
-from .socp import Model as SOCModel
-from .socp import SOCProg
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from collections.abc import Iterable
-from .subroutines import flat, rso_broadcast, vert_comb
 
+from numbers import Real
+from scipy.sparse import csr_matrix, coo_matrix
 
-class Model(SOCModel):
+from .subroutines import *
+from .solvers import def_solver
+from .solvers import lpg_solver as lpg
+from .solvers import eco_solver as eco
+from .solvers import clb_solver as clb
+from .solvers import grb_solver as grb
+from .solvers import msk_solver as msk
+from .solvers import cpt_solver as cpt
+
+class Model:
     """
-    The Model class creates an SOCP model object
+    The Model class creates a conic optimization model object.
     """
 
-    def __init__(self, nobj=False, mtype='R', name=None, top=None):
-
-        super().__init__(nobj, mtype, name, top)
-        self.psd_vars = []
-        self.exp_constr = []
-        self.other_constr = []
-        self.det_constr = []
-
-    def reset(self):
-
-        self.lin_constr = []
-        self.pws_constr = []
-        self.cone_constr = []
-        self.exp_constr = []
-        self.other_constr = []
-        self.bounds = []
-        self.aux_constr = []
-        self.aux_bounds = []
-        self.aux_ipc = []
-        self.cvx_constr = []
-
-    def st(self, constr):
-
-        if isinstance(constr, Iterable):
-            for item in constr:
-                self.st(item)
-        elif isinstance(constr, ExpConstr):
-            self.exp_constr.append(constr)
-        elif isinstance(constr, CvxConstr):
-            if constr.xtype in 'XLPFN':
-                self.other_constr.append(constr)
-            elif constr.xtype in 'OD':
-                self.det_constr.append(constr)
-            else:
-                super().st(constr)
-        elif isinstance(constr, KLConstr):
-            self.other_constr.append(constr)
-        elif isinstance(constr, LMIConstr):
-            self.other_constr.append(constr)
-        else:
-            super().st(constr)
-
-        self.pupdate = True
-        self.dupdate = True
-
-        return constr
-
-    def do_math(self, primal=True, refresh=True, obj=True):
+    def __init__(self):
         """
-        Return the linear or conic programming problem as the
-        standard formula of the model.
+        Create a conic optimization model object.
+        """
+
+        self.obj = None
+        self.sign = 1
+        self.variables = []
+        self.constrs = []
+        self.lmicons = []
+        self.bounds = []
+        self.socdoms = []
+        self.ecdoms = []
+        self.last = 0
+
+        self.solution = None
+        self.primal = None
+        self.dual = None
+
+        self.primal_update = True
+        self.dual_update = True
+
+    def var(self, shape=(), vtype='C', name=None):
+        """
+        Returns a new variable array.
 
         Parameters
         ----------
-        primal : bool, default True
-            Specify whether return the primal formula of the model.
-            If primal=False, the method returns the daul formula.
-
-        refresh : bool
-            Leave the argument unspecified.
-
-        obj : bool
-            Leave the argument unspecified.
+        shape : tuple, optional
+            The shape of the variable array.
+        vtype : str, optional
+            The type of the variable array. It can be a single character 
+            or a sequence of characters, where the value 'C' (default) 
+            represents continuous variables, 'B' represents binary variables, 
+            and 'I' represents general integer variables.
+        name : str, optional
+            The name of the variable array. 
 
         Returns
         -------
-        prog : GCProg
-            A conic programming problem.
+        var_array : rsome.gcp.Vars
+            A new variable array.
         """
 
-        if primal:
-            if self.primal is not None and not self.pupdate:
-                return self.primal
+        vtypes = pd.Series(list(vtype)).str.upper().astype(str)
+        if not vtypes.isin(['C', 'B', 'I']).all():
+            msg = "Variable type can only be 'C' or 'B' or 'I'."
+            raise ValueError(msg)
+        if len(vtypes) > 1:
+            vtype = vtypes.values.flatten()
 
-            if refresh:
-                self.auxs = []
-                self.aux_constr = []
-                self.aux_bounds = []
-                self.aux_ipc = []
-                self.last = self.vars[-1].first + self.vars[-1].size
+        var_array = Vars(self, self.last, shape, vtype, name)
+        self.last += var_array.size
+        self.variables.append(var_array)
 
-            more_exp = []
-            more_others = []
-            more_det = []
-            if self.obj is not None:
-                obj_constr = (self.vars[0] - self.sign * self.obj >= 0)
-                if isinstance(obj_constr, CvxConstr):
-                    constr = obj_constr
-                    if constr.xtype in 'XLPF':
-                        more_others.append(constr)
-                    elif constr.xtype in 'OD':
-                        more_det.append(constr)
+        return var_array
 
-            for constr in self.det_constr + more_det:
-                if constr.xtype == 'O':
-                    affine_in = constr.affine_in
-                    affine_out = constr.affine_out * (1/constr.multiplier)
-                    dim = affine_in.shape[0]
-
-                    Zmat = self.dvar((dim, dim), aux=True).to_affine().tril()
-                    vec = self.dvar(dim, aux=True)
-
-                    self.aux_constr.append(vec.sum() - affine_out >= 0)
-                    more_others.append(vec <= Zmat.diag().log())
-                    more_others.append(rstack([affine_in, Zmat],
-                                              [Zmat.T, Zmat.diag(fill=True)]) >> 0)
-                    more_others.append(affine_in >> 0)
-                elif constr.xtype == 'D':
-                    affine_in = constr.affine_in
-                    affine_out = constr.affine_out * (1/constr.multiplier)
-                    dim = affine_in.shape[0]
-
-                    Zmat = self.dvar((dim, dim), aux=True).to_affine().tril()
-                    val = self.dvar(1, aux=True)
-
-                    self.aux_constr.append(val - affine_out >= 0)
-                    self.aux_ipc.append(IPCone(val, Zmat.diag(), [1]*dim))
-                    more_others.append(rstack([affine_in, Zmat],
-                                              [Zmat.T, Zmat.diag(fill=True)]) >> 0)
-                    more_others.append(affine_in >> 0)
-
-            lmi = []
-            for constr in self.other_constr + more_others:
-                if isinstance(constr, KLConstr):
-                    ns = constr.p.size
-                    aux_var = self.dvar(ns, aux=True)
-                    self.aux_constr.append(aux_var.sum() <= constr.r)
-                    for s in range(ns):
-                        ps = constr.phat[s]
-                        p = constr.p[s]
-
-                        entro_constr = aux_var[s] * (1/ps) >= -(p * (1/ps)).entropy()
-                        exp_constr = ExpConstr(entro_constr.model,
-                                               entro_constr.affine_out,
-                                               1, entro_constr.affine_in)
-
-                        more_exp.append(exp_constr)
-                elif isinstance(constr, PCvxConstr):
-                    if constr.xtype == 'X':
-                        affine_out = constr.affine_out * (1/constr.multiplier)
-                        exprs_list = rso_broadcast(constr.affine_in,
-                                                   constr.affine_scale,
-                                                   affine_out)
-                        for exprs in exprs_list:
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        exprs[0],
-                                                        -exprs[2], exprs[1])
-                            self.exp_constr.append(exp_cone_constr)
-                    elif constr.xtype == 'L':
-                        affine_out = constr.affine_out * (1/constr.multiplier)
-                        exprs_list = rso_broadcast(constr.affine_in,
-                                                   constr.affine_scale,
-                                                   affine_out)
-                        for exprs in exprs_list:
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        exprs[2], exprs[0], exprs[1])
-                            self.exp_constr.append(exp_cone_constr)
-                elif isinstance(constr, CvxConstr):
-                    if constr.xtype == 'P':
-                        affine_out = constr.affine_out * (1/constr.multiplier)
-                        aux_var = self.dvar(constr.affine_in.shape)
-                        self.aux_constr.append(aux_var.sum() >= affine_out)
-                        ns = constr.affine_in.size
-                        affine_in = constr.affine_in.reshape(ns)
-                        affine_aux = aux_var.to_affine().reshape(ns)
-                        for s in range(ns):
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        affine_aux[s],
-                                                        1, affine_in[s])
-                            more_exp.append(exp_cone_constr)
-                    elif constr.xtype == 'X':
-                        affine_out = constr.affine_out * (1/constr.multiplier)
-                        exprs_list = rso_broadcast(constr.affine_in, affine_out)
-                        for exprs in exprs_list:
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        exprs[0], -exprs[1], 1)
-                            self.exp_constr.append(exp_cone_constr)
-                    elif constr.xtype == 'L':
-                        affine_out = constr.affine_out * (1/constr.multiplier)
-                        exprs_list = rso_broadcast(constr.affine_in, affine_out)
-                        for exprs in exprs_list:
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        exprs[1], exprs[0], 1)
-                            self.exp_constr.append(exp_cone_constr)
-                    elif constr.xtype == 'F':
-                        affine_out = constr.affine_out * (1/constr.multiplier)
-                        exprs_list = rso_broadcast(constr.affine_in, affine_out)
-                        ns = len(exprs_list)
-                        aux_var = self.dvar((ns, 2))
-                        self.aux_constr.append(aux_var.sum(axis=1) <= 1)
-                        for s, exprs in enumerate(exprs_list):
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        exprs[0] + exprs[1],
-                                                        aux_var[s, 0], 1)
-                            self.exp_constr.append(exp_cone_constr)
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        exprs[1],
-                                                        aux_var[s, 1], 1)
-                            self.exp_constr.append(exp_cone_constr)
-                    elif constr.xtype == 'N':
-                        affine_in = constr.affine_in
-                        affine_out = constr.affine_out * (1/constr.multiplier)
-                        order = constr.params
-                        dim_in = affine_in.size
-                        aux_xvar = self.dvar(dim_in).to_affine()
-                        aux_zvar = self.dvar(dim_in).to_affine()
-                        aux_rvar = self.dvar(dim_in).to_affine()
-                        aux_yvar = self.dvar().to_affine()
-                        self.aux_constr.append(affine_in <= aux_xvar)
-                        self.aux_constr.append(-affine_in <= aux_xvar)
-                        self.aux_constr.append(aux_zvar.sum() <= aux_yvar)
-                        self.aux_constr.append(aux_yvar + affine_out <= 0)
-                        for s in range(dim_in):
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        -aux_rvar[s] * (1/(order - 1)),
-                                                        aux_yvar,
-                                                        aux_xvar[s])
-                            self.exp_constr.append(exp_cone_constr)
-                            exp_cone_constr = ExpConstr(constr.model,
-                                                        aux_rvar[s],
-                                                        aux_zvar[s],
-                                                        aux_xvar[s])
-                            self.exp_constr.append(exp_cone_constr)
-                elif isinstance(constr, LMIConstr):
-                    lmi.append({'linear': constr.linear,
-                                'const': constr.const,
-                                'dim': constr.dim})
-                    expr = Affine(constr.model, constr.linear, constr.const)
-                    dim = expr.shape[0]
-                    tridx = np.triu_indices(dim, 1)
-                    self.aux_constr.append(expr[tridx] == expr.T[tridx])
-
-            xmat = []
-            for constr in self.exp_constr + more_exp:
-                aux_var = self.dvar(3, aux=True)
-                self.aux_constr.append(aux_var[0] - constr.expr1 == 0)
-                self.aux_constr.append(aux_var[1] - constr.expr2 <= 0)
-                self.aux_constr.append(aux_var[2] - constr.expr3 == 0)
-                xmat.append(list(range(aux_var.first, aux_var.first + 3)))
-
-            formula = super().do_math(primal=True, refresh=False, obj=obj)
-            formula = GCProg(formula.linear, formula.const, formula.sense,
-                             formula.vtype, formula.ub, formula.lb,
-                             formula.qmat, xmat, lmi, formula.obj)
-            self.primal = formula
-            self.pupdate = False
-
-            return formula
-
-        else:
-            if self.dual is not None and not self.dupdate:
-                return self.dual
-
-            primal = self.do_math(obj=obj)
-            pvar_num = primal.linear.shape[1]
-
-            dual_socp = super().do_math(primal=False, refresh=False, obj=obj)
-
-            if len(primal.xmat) == 0 and len(primal.lmi) == 0:
-                formula = GCProg(dual_socp.linear, dual_socp.const, dual_socp.sense,
-                                 dual_socp.vtype, dual_socp.ub, dual_socp.lb,
-                                 dual_socp.qmat, [], [], dual_socp.obj)
-                self.dual = formula
-                return formula
-
-            if len(primal.qmat) == 0:
-                pxmat = primal.xmat
-                plmi = primal.lmi
-            else:
-                num_exp = len(primal.xmat)
-                i_idx = np.array([range(num_exp)] * 3).T.flatten()
-                j_idx = flat(primal.xmat)
-                sp_xmat = sp.csr_matrix(([1, 1, 1] * num_exp,
-                                         (i_idx, j_idx)),
-                                        (num_exp, pvar_num))
-                socp_idx = flat(primal.qmat)
-                keep_idx = [i for i in range(pvar_num)
-                            if i not in socp_idx]
-                sp_xmat = sp_xmat[:, keep_idx]
-                pxmat = [list(sp_xmat[i].indices) for i in range(num_exp)]
-
-                for each in primal.lmi:
-                    if each['linear'].shape[1] < pvar_num:
-                        each['linear'].resize((each['linear'].shape[0], pvar_num))
-                    each['linear'] = each['linear'][:, keep_idx]
-                plmi = primal.lmi
-
-            linear = dual_socp.linear
-            const = dual_socp.const
-            sense = dual_socp.sense
-            obj = dual_socp.obj
-            vtype = dual_socp.vtype
-            ub = dual_socp.ub
-            lb = dual_socp.lb
-            qmat = dual_socp.qmat
-
-            num_xc = len(pxmat)
-            if num_xc > 0:
-                count_col = np.arange(0, 3*num_xc, 3).reshape((num_xc, 1))
-                xmat = count_col + np.array([[0, 1, 2]]*num_xc)
-                xmat = list((linear.shape[1] + xmat))
-                data = [-1, 1, -1, -1] * num_xc
-                i_idx = np.array([ex + ex[-1:] for ex in pxmat]).flatten()
-                j_idx = (count_col + np.array([2, 1, 0, 2])).flatten()
-                extra_block = sp.csr_matrix((data, (i_idx, j_idx)),
-                                            (linear.shape[0], 3*num_xc))
-
-                linear = sp.hstack((linear, extra_block))
-                obj = np.hstack((obj, np.zeros(3*num_xc)))
-                ub = np.hstack((ub, np.inf*np.ones(3*num_xc)))
-                lb = np.hstack((lb, -np.inf*np.ones(3*num_xc)))
-                vtype = np.hstack((vtype, np.array(['C']*3*num_xc)))
-            else:
-                xmat = []
-
-            num_lmi = len(plmi)
-            if num_lmi > 0:
-                linear_list = []
-                const_list = [obj]
-                dims = []
-                lmi = []
-                here = 0
-                total_col = linear.shape[1] + sum([each['dim']**2 for each in plmi])
-                for each in plmi:
-                    each_linear = each['linear']
-                    if each_linear.shape[1] != linear.shape[0]:
-                        each_linear.resize([each_linear.shape[0], linear.shape[0]])
-                    linear_list.append(each_linear)
-
-                    each_const = -each['const']
-                    const_list.append(each_const.flatten())
-
-                    each_dim = each['dim']
-                    dims.append(each['dim'])
-
-                    each_row = each_dim ** 2
-                    each_idx = np.arange(each_row)
-                    temp_idx = linear.shape[1] + here + each_idx
-                    lmi_linear = sp.csr_matrix((np.ones(each_row),
-                                                (each_idx, temp_idx)),
-                                               (each_row, total_col))
-                    here += each_row
-                    lmi.append({'linear': lmi_linear,
-                                'const': np.zeros((each_dim, each_dim)),
-                                'dim': each_dim})
-
-                extra_block = sp.csr_matrix(sp.vstack(linear_list).T)
-
-                linear = sp.hstack((linear, extra_block))
-                obj = np.hstack((const_list))
-                extra_dim = np.square(dims).sum()
-                ub = np.hstack((ub, np.inf*np.ones(extra_dim)))
-                lb = np.hstack((lb, -np.inf*np.ones(extra_dim)))
-                vtype = np.hstack((vtype, np.array(['C']*extra_dim)))
-            else:
-                lmi = []
-
-            formula = GCProg(sp.csr_matrix(linear), const, sense,
-                             vtype, ub, lb, qmat, xmat, lmi, obj)
-
-            self.dual = formula
-            self.dupdate = False
-            return formula
-
-    def soc_solve(self, solver=None, degree=4, cuts=(-30, 60),
-                  display=True, params={}):
+    def min(self, obj):
         """
-        Solve the approximated SOC model with the selected solver interface.
+        Specify the model objective to be minimized.
 
         Parameters
         ----------
-            solver : {None, lpg_solver, clp_solver, ort_solver, eco_solver
-                      cpx_solver, grb_solver, msk_solver}
-                Solver interface used for model solution. Use default solver
-                if solver=None.
-            degree : int
-                The L-degree value for approximating exponential cone
-                constraints.
-            cuts : tuple of two integers
-                The lower and upper cut-off values for the SOC approximation
-                of exponential constraints.
-            display : bool
-                Display option of the solver interface.
-            params : dict
-                A dictionary that specifies parameters of the selected solver.
-                So far the argument only applies to Gurobi, CPLEX, and Mosek.
+        obj : rsome.gcp.Vars or rsome.gcp.Affine
+            The objective function to be minimized.
         """
 
-        formula = self.do_math(obj=True).to_socp(degree, cuts)
-        if solver is None:
-            solution = def_sol(formula, display, params)
+        if isinstance(obj, (Vars, Affine)):
+            obj = obj.to_affine()
+
+        self.obj = obj
+        self.sign = 1
+        self.primal_update = True
+        self.dual_update = True
+
+    def max(self, obj):
+        """
+        Specify the model objective to be maximized.
+
+        Parameters
+        ----------
+        obj : rsome.gcp.Vars or rsome.gcp.Affine
+            The objective function to be maximized.
+        """
+
+        if isinstance(obj, (Vars, Affine)):
+            obj = obj.to_affine()
+
+        self.obj = obj
+        self.sign = -1
+        self.primal_update = True
+        self.dual_update = True
+
+    def st(self, *args):
+        """
+        Add constraints to the model.
+        
+        Parameters
+        ----------
+        *args : rsome.gcp.LinConstr, rsome.gcp.Bounds, rsome.gcp.SOCDomain,
+                rsome.gcp.ECDomain, rsome.gcp.LMIConstr
+            The constraints to be added to the model.
+        """
+
+        for arg in args:
+            if isinstance(arg, LinConstr):
+                self.constrs.append(arg)
+            elif isinstance(arg, Bounds):
+                self.bounds.append(arg)
+            elif isinstance(arg, SOCDomain):
+                self.socdoms.append(arg)
+            elif isinstance(arg, ECDomain):
+                self.ecdoms.append(arg)
+            elif isinstance(arg, LMIConstr):
+                self.lmicons.append(arg)
+                if arg.equal:
+                    i, j = np.triu_indices(arg.dim, 1)
+                    affine = Affine(arg.model, arg.linear, arg.const)
+                    self.constrs.append(affine[i, j] == affine[j, i])
+            else:
+                raise TypeError("Unknown constraint type.")
+
+        self.primal_update = True
+        self.dual_update = True
+
+    def const_affine(self, const):
+        """
+        Create an affine type expression that is equivalent to a constant.
+        
+        Parameters
+        ----------
+        const : Real or array-like
+            The constant to be converted to an affine type expression.
+        
+        Returns
+        -------
+        affine : rsome.gcp.Affine
+            The affine expresion that is equivalent to the constant.
+
+        Examples
+        --------
+        >>> model = Model()
+        >>> x = model.var(shape=(3,), vtype='C', name='x')
+        >>> model.const_affine(1)
+        >>> model.const_affine(np.array([1, 2, 3]))
+        """
+
+        if isinstance(const, Real):
+            const = np.array(const)
+        size = const.size
+        linear = csr_matrix(([], [], [0]*(size+1)), shape=(size, self.last))
+
+        return Affine(self, linear, const)
+
+    def get_primal(self):
+        """
+        Return the primal form of the model as a convex conic optimization 
+        program.
+
+        Returns
+        -------
+        primal : rsome.gcp.GCProg
+            The primal form of the model.
+        """
+
+        if len(self.variables) == 0:
+            raise RuntimeError("No variable is defined for this model.")
+        elif self.obj is None:
+            raise RuntimeError("The objective function is undefined.")
+        elif isinstance(self.obj, (Real, np.ndarray)):
+            linear = csr_matrix(([], ([], [])), (1, self.last))
+            self.obj = Affine(self, linear, np.array(self.obj).flatten())
+
+        data_each_list = []
+        indices_each_list = []
+        constr_last = 0
+        for constr in self.constrs:
+            data_each_list.append(constr.linear.data)
+            indices_each_list.append(constr.linear.indices)
+            constr_last += constr.linear.shape[0]
+            constr.last = constr_last
+        data_each = tuple(data_each_list)
+        indices_each = tuple(indices_each_list)
+
+        if data_each:
+            data = np.concatenate(data_each)
+            indices = np.concatenate(indices_each)
+
+            nnz = 0
+            indptr = [0]
+            for constr in self.constrs:
+                indptr.extend(constr.linear.indptr[1:] + nnz)
+                nnz += constr.linear.nnz
+
+            row, col = len(indptr) - 1, self.last
+            linear = csr_matrix((data, indices, indptr), (row, col))
+            const_items = tuple(constr.const.flatten()
+                                for constr in self.constrs)
+            const = np.concatenate(const_items)
+            sense_items = tuple(constr.sense.flatten()
+                                for constr in self.constrs)
+            sense = np.concatenate(sense_items)
         else:
-            solution = solver.solve(formula, display, params)
+            linear = csr_matrix(([], ([], [])), (1, self.last))
+            const = np.array([0])
+            sense = np.array([1])
+        const = const.astype(float)
 
-        if isinstance(solution, Solution):
-            self.solution = solution
+        obj = self.obj.linear.toarray().flatten().astype(float)
+        vtype_items = [np.array([var.vtype] * var.size) if len(var.vtype) == 1
+                       else np.array(list(var.vtype))
+                       for var in self.variables]
+        vtype = np.concatenate(vtype_items)
+        ub = np.array([np.inf] * self.last)
+        lb = np.array([-np.inf] * self.last)
+        for b in self.bounds:
+            if b.btype == 'UB':
+                ub[b.indices] = 0
+            elif b.btype == 'LB':
+                lb[b.indices] = 0
+
+        qmat = [[q.idx_outer] + list(q.idx_inner) for q in self.socdoms]
+        xmat = [c.idx for c in self.ecdoms]
+        lmi = [{'linear': c.linear, 'const': -c.const, 'dim': c.dim}
+               for c in self.lmicons]
+
+        formula = GCProg(
+            linear, -const, sense, lmi,
+            vtype, ub, lb,
+            qmat, xmat, self.sign*obj
+        )
+        self.primal = formula
+        self.primal_update = False
+
+        return formula
+
+    def get_dual(self, reduce=True):
+        """
+        Return the dual form of the model as a convex conic optimization 
+        program.
+
+        Parameters
+        ----------
+        reduce : bool, optional
+            If True, the dual form of the model will be reformulated to reduce
+            auxiliary variables and linear constraints related to second-order
+            cones.
+        
+        Returns
+        -------
+        dual : rsome.gcp.GCProg
+            The dual form of the model.
+        """
+
+        pform = self.do_math(primal=True)
+
+        linear = csr_matrix(pform.linear.T)
+        row, col = linear.shape
+        all_row = row
+        const = - pform.obj.copy()
+        sense = np.zeros(row)
+        idx_neg = (pform.ub == 0) & (pform.lb < 0)
+        if (idx_neg).any():
+            linear[idx_neg] = - linear[idx_neg]
+            const[idx_neg] = - const[idx_neg]
+        idx_free = (pform.ub > 0) & (pform.lb < 0)
+        sense[idx_free] = 1
+        idx_fixed = (pform.ub == pform.lb)
+        if (idx_fixed).any():
+            linear = linear[~idx_fixed]
+            const = const[~idx_fixed]
+            sense = sense[~idx_fixed]
+            row = linear.shape[0]
+
+        obj = - pform.const.copy()
+        ub = np.zeros(col)
+        lb = - np.inf * np.ones(col)
+        ub[pform.sense == 1] = np.inf
+
+        qmat = []
+        idx_qmat = [idx for q in pform.qmat for idx in q]
+        reduce = is_speye(linear[idx_qmat], len(idx_qmat)) and reduce
+        if reduce:
+            for q in pform.qmat:
+                dq = list(linear[q].indices)
+                qmat.append(dq)
+                obj[dq[0]] *= -1
+                linear[:, dq[0]] *= -1
+                ub[dq[0]], lb[dq[0]] = - lb[dq[0]], 0
+
+            idx_constr = np.delete(np.arange(row), idx_qmat)
+            linear = linear[idx_constr]
+            sense = sense[idx_constr]
+            const = const[idx_constr]
+            row, col = linear.shape
+        elif pform.qmat:
+            extra_col = 0
+            for q in pform.qmat:
+                qmat.append(list(col + extra_col + np.arange(len(q))))
+                extra_col += len(q)
+
+            extra_ub = np.inf * np.ones(extra_col)
+            extra_lb = - np.inf * np.ones(extra_col)
+            extra_lb[[q[0] - col for q in qmat]] = 0
+            extra_block = csr_matrix(
+                (np.ones(extra_col), (idx_qmat, np.arange(extra_col))),
+                shape=(row, extra_col)
+            )
+            linear = sp.hstack((linear, extra_block))
+            ub = np.concatenate((ub, extra_ub))
+            lb = np.concatenate((lb, extra_lb))
+            obj = np.concatenate((obj, np.zeros(extra_col)))
+            row, col = linear.shape
+
+        pxmat = pform.xmat
+        num_ec = len(pxmat)
+        if num_ec > 0:
+            xmat = [col + i*3 + np.arange(3) for i in range(num_ec)]
+            extra_col = num_ec * 3
+            values = [-1, np.exp(-1), -1] * num_ec
+            row_idx = np.array([ec[::-1] for ec in pxmat]).flatten()
+            col_idx = np.arange(num_ec * 3)
+            extra_block = sp.csr_matrix(
+                (values, (row_idx, col_idx)),
+                (all_row, extra_col)
+            )
+            if reduce:
+                extra_block = extra_block[idx_constr]
+            linear = sp.hstack((linear, extra_block))
+            obj = np.hstack((obj, np.zeros(extra_col)))
+            ub = np.hstack((ub, np.inf*np.ones(extra_col)))
+            lb = np.hstack((lb, -np.inf*np.ones(extra_col)))
+            row, col = linear.shape
         else:
-            self.solution = None
+            xmat = []
+
+        plmi = pform.lmi
+        num_psc = len(plmi)
+        if num_psc > 0:
+            extra_col = sum([each['dim']**2 for each in plmi])
+            lmi = []
+            current_col = 0
+            all_linear = []
+            all_const = [obj]
+            for psc in plmi:
+                each_dim = psc['dim']
+                size = each_dim ** 2
+                all_linear.append(psc['linear'])
+                all_const.append(-psc['const'].flatten())
+
+                values = np.ones(size)
+                row_idx = np.arange(size)
+                col_idx = col + current_col + row_idx
+                lmi_linear = csr_matrix((values, (row_idx, col_idx)),
+                                        (size, col + extra_col))
+                lmi.append({'linear': lmi_linear,
+                            'const': np.zeros((each_dim, each_dim)),
+                            'dim': each_dim})
+                current_col += size
+            extra_block = sp.csr_matrix(sp.vstack(all_linear).T)
+            obj = np.hstack((all_const))
+            if reduce:
+                extra_block = extra_block[idx_constr]
+            linear = sp.hstack((linear, extra_block))
+            ub = np.hstack((ub, np.inf*np.ones(extra_col)))
+            lb = np.hstack((lb, -np.inf*np.ones(extra_col)))
+            row, col = linear.shape
+        else:
+            lmi = []
+
+        vtype = np.array(['C'] * col)
+        formula = GCProg(linear, -const, sense, lmi, 
+                         vtype, ub, lb, qmat, xmat, obj)
+        self.dual = formula
+        self.dual_update = False
+
+        return formula
+
+    def do_math(self, primal=True, reduce=True):
+        """
+        Return a convex conic optimizatoin program defined by the model.
+
+        Parameters
+        ----------
+        primal : bool, optional
+            If True, the primal form of the model will be returned. Otherwise,
+            return the dual form of the model.
+        reduce : bool, optional
+            If True, the dual form of the model will be reformulated to reduce
+            auxiliary variables and linear constraints related to second-order
+            cones. It has no effect if the argument 'primal' is True.
+        
+        Returns
+        -------
+        program : rsome.gcp.GCProg
+            A convex conic optimizatoin program defined by the model.
+        """
+
+        if primal:
+            if self.primal is None or self.primal_update:
+                return self.get_primal()
+            else:
+                return self.primal
+        else:
+            if self.dual is None or self.dual_update:
+                return self.get_dual(reduce=reduce)
+            else:
+                return self.dual
+
+    def solve(self, solver=None, display=True, log=False, params={}):
+        """
+        Solve the model, and update the solution attribute of the model by
+        the solution result.
+        
+        Parameters
+        ----------
+        solver : str, optional
+            The solver to be used for solving the model. If unspecified, a
+            default solver will be selected based on the model's properties.
+        display : bool, optional
+            If True, the solution status and time will be displayed.
+        log : bool, optional
+            If True, the solver log will be displayed.
+        params : dict, optional
+            The parameters to be passed to the solver. The keys of the 
+            dictionary should be the names of the parameters, and the values 
+            should be the values of the parameters.
+        """
+
+        self.solution = self.do_math().solve(solver, display, log, params)
+
+    def get(self):
+        """
+        Return the objective value of the model.
+
+        Returns
+        -------
+        objval : float
+            The objective value of the model.
+        """
+
+        if self.solution is None:
+            raise RuntimeError("No optimal solution available.")
+        else:
+            objval = self.sign*self.solution.objval + self.obj.const.item()
+            return objval
 
 
-class GCProg(SOCProg):
+class Vars:
     """
-    The GCProg class creates an exponential/semidefinite cone program
+    The Vars class creates a decision variable array object.
     """
 
-    def __init__(self, linear, const, sense, vtype, ub, lb, qmat, xmat, lmi, obj=None):
+    __array_priority__ = 100
 
-        super().__init__(linear, const, sense, vtype, ub, lb, qmat, obj)
-        self.xmat = xmat
-        self.lmi = lmi
+    def __init__(self, model, first, shape, vtype, name=None):
+        """
+        Create a variable object.
+        
+        Parameters
+        ----------
+        model : Model
+            The model to which the variable belongs.
+        first : int
+            The index of the first element of the variable in the model.
+        shape : int or tuple
+            The shape of the variable.
+        vtype : str
+            The type of the variable.
+        name : str, optional
+            The name of the variable.
+        """
+
+        shape = (shape, ) if isinstance(shape, int) else tuple(shape)
+
+        self.model = model
+        self.first = first
+        self.shape = shape
+        self.size = int(np.prod(shape))
+        self.last = first + self.size
+        self.indices = None
+        self.ndim = len(shape)
+        self.vtype = vtype
+        self.name = name
 
     def __repr__(self):
 
-        xmat = self.xmat
-        lmi = self.lmi
-        string = 'Conic program object:\n'
-        socp_str = super().__repr__()
-        string += socp_str[socp_str.find('\n')+1:]
-        string += '---------------------------------------------\n'
-        string += 'Number of ExpCone constraints: {0}\n'.format(len(xmat))
-        string += '---------------------------------------------\n'
-        string += 'Number of PSCone constraints:  {0}\n'.format(len(lmi))
+        var_name = f"{self.name}: " if self.name is not None else ""
+
+        vtype = pd.Series(list(self.vtype)).unique()
+        if len(vtype) == 1:
+            all_types = {'C': 'continuous',
+                         'B': 'binary',
+                         'I': 'integer'}
+            var_type = all_types[vtype.item()]
+        else:
+            if pd.Series(list(vtype)).isin(['C', 'B', 'I']).all():
+                var_type = 'mixed-type'
+            else:
+                msg = "Variable type can only be 'C' or 'B' or 'I'."
+                raise ValueError(msg)
+
+        if self.shape == ():
+            var_dim = 'an' if var_type[0] == 'i' else 'a'
+        else:
+            var_dim = 'x'.join([str(dim) for dim in self.shape])
+
+        suffix = 's' if np.prod(self.shape) > 1 else ''
+
+        return f"{var_name}{var_dim} {var_type} variable{suffix}"
+
+    def get_indices(self):
+        """
+        Return the indices of the variable.
+
+        Returns
+        -------
+        indices : np.ndarray
+            The indices of the variable.
+        """
+
+        if self.indices is None:
+            self.indices = np.arange(self.first, self.last)
+
+        return self.indices
+
+    def to_affine(self):
+        """
+        Return the equivalent affine expression of the variable.
+
+        Returns
+        -------
+        affine : rsome.gcp.Affine
+            The equivalent affine expression of the variable.
+        """
+
+        rows = self.size
+
+        data = np.ones(rows)
+        indices = self.first + np.arange(rows)
+        indptr = np.arange(rows+1)
+
+        linear = csr_matrix(
+            (data, indices, indptr),
+            shape=(rows, self.model.last)
+        )
+
+        const = np.zeros(self.shape)
+
+        return Affine(self.model, linear, const)
+
+    def __getitem__(self, item):
+
+        var_idx =  np.arange(self.first, self.last).reshape(self.shape)
+        indices = var_idx[item]
+        size = indices.size
+        indptr = np.arange(size + 1)
+        values = np.ones(size)
+        linear = csr_matrix(
+            (values, indices.flatten(), indptr),
+            shape=(size, self.model.last)
+        )
+
+        return Affine(self.model, linear, np.zeros(indices.shape))
+
+    def __mul__(self, other):
+
+        return self.to_affine().__mul__(other)
+
+    def __rmul__(self, other):
+
+        return self.to_affine().__mul__(other)
+
+    def __matmul__(self, other):
+
+        return self.to_affine().__matmul__(other)
+
+    def __rmatmul__(self, other):
+
+        return self.to_affine().__rmatmul__(other)
+
+    @property
+    def T(self):
+
+        return self.to_affine().T
+
+    def __neg__(self):
+
+        return self.to_affine().__neg__()
+
+    def __add__(self, other):
+
+        return self.to_affine().__add__(other)
+
+    def __radd__(self, other):
+
+        return self.__add__(other)
+
+    def __sub__(self, other):
+
+        return self.__add__(-other)
+
+    def __rsub__(self, other):
+
+        return (-self).__add__(other)
+
+    def reshape(self, shape):
+
+        """
+        Reshape the variable.
+
+        Parameters
+        ----------
+        shape : tuple
+            The new shape of the variable.
+        
+        Returns
+        -------
+        variable : rsome.gcp.Affine
+            The equivalent affine expression of the reshaped variable.
+        """
+
+        return self.to_affine().reshape(shape)
+
+    def sum(self, axis=None):
+        """
+        Return the sum of the variable along the given axis.
+
+        Parameters
+        ----------
+        axis : int, tuple, optional
+            The axis along which the sum is computed. If None, the sum of the
+            variable is returned. It specified as an integer or a tuple of
+            integers, the sum is computed along the specified axis or axes.
+        
+        Returns
+        -------
+        variable : rsome.gcp.Affine
+            The affine expression representing the summation of variables.
+        """
+
+        return self.to_affine().sum(axis)
+
+    def cumsum(self, axis=None):
+        """
+        Return the cumulative sum of the variable along the given axis.
+
+        Parameters
+        ----------
+        axis : int, tuple, optional
+            The axis along which the cummulative sum is computed. The default
+            (None) is to compute the cumsum over the flattened array.
+            
+        Returns
+        -------
+        variable : rsome.gcp.Affine
+            The affine expression representing the cumulative sum of
+            expressions.
+        """
+    
+        return self.to_affine().cumsum(axis)
+
+    def __le__(self, other):
+
+        if isinstance(other, (Real, np.ndarray)):
+            if (other == np.array(0)).all():
+                return Bounds(
+                    self.model, 
+                    np.arange(self.first, self.last), 'UB'
+                )
+
+        return self.to_affine().__le__(other)
+
+    def __ge__(self, other):
+
+        if isinstance(other, (Real, np.ndarray)):
+            if (other == np.array(0)).all():
+                return Bounds(
+                    self.model, 
+                    np.arange(self.first, self.last), 'LB'
+                )
+
+        return self.to_affine().__ge__(other)
+
+    def __eq__(self, other):
+
+        return self.to_affine().__eq__(other)
+
+    def __rshift__(self, other):
+
+        return self.to_affine().__rshift__(other)
+
+    def __lshift__(self, other):
+
+        return self.to_affine().__lshift__(other)
+
+    def get(self):
+
+        """
+        Return the optimal solution of the decision variable.
+
+        Returns
+        -------
+        value : np.ndarray or float
+            The optimal solution of the decision variable.
+        """
+
+        solution = self.model.solution
+        if np.isnan(solution.objval):
+            raise RuntimeError(
+                "No optimal solution available. "
+                f"{solution.solver} solution status: {solution.status}"
+            )
+
+        indices = range(self.first, self.first + self.size)
+        var_sol = np.array(solution.x)[indices]
+        if self.shape == ():
+            var_sol = var_sol[0]
+        else:
+            var_sol = var_sol.reshape(self.shape)
+
+        return var_sol
+
+
+class Affine:
+    """
+    The Affine class creates an affine expression array object.
+    """
+
+    __array_priority__ = 100
+
+    def __init__(self, model, linear, const):
+
+        """
+        Create an affine expression object.
+
+        Parameters
+        ----------
+        model : Model
+            The model to which the affine expression belongs.
+        linear : csr_matrix
+            The linear coefficients of the affine expression.
+        const : np.ndarray
+            The constant term of the affine expression.
+        
+        Returns
+        -------
+        affine : rsome.gcp.Affine
+            The affine expression object.
+        """
+
+        const = np.array(const)
+
+        self.model = model
+        self.linear = linear
+        self.const = const
+        self.shape = const.shape
+        self.size = const.size
+        self.ndim = len(self.shape)
+
+    def __repr__(self):
+
+        if self.shape == ():
+            expr_dim = 'an'
+        else:
+            expr_dim = 'x'.join([str(dim) for dim in self.shape])
+        suffix = 's' if self.size > 1 else ''
+
+        return f"{expr_dim} affine expression{suffix}"
+
+    def to_affine(self):
+
+        return self
+ 
+    def __getitem__(self, item):
+
+        const = self.const[item]
+        index = np.arange(self.size).reshape(self.shape)[item].flatten()
+        linear = self.linear[index, :]
+
+        return Affine(self.model, linear, const)
+
+    def __mul__(self, other):
+
+        const = self.const * other
+        if isinstance(other, Real):
+            linear = other * self.linear
+        else:
+            other = check_numeric(other, toarray=True)
+            linear = mul_coef(self.shape, other) @ self.linear
+
+        return Affine(self.model, linear, const)
+
+    def __rmul__(self, other):
+
+        return self.__mul__(other)
+
+    def __matmul__(self, other):
+
+        if sp.issparse(other) and self.ndim in [1, 2]:
+            const = self.const @ other
+            coef = sparse_matmul_coef(self.shape, coo_matrix(other))
+        else:
+            other = check_numeric(other, toarray=True)
+            const = self.const @ other
+            coef = matmul_coef(self.shape, other, const.shape) 
+        
+        linear = coef @ self.linear
+        return Affine(self.model, linear, const)
+
+    def __rmatmul__(self, other):
+
+        if sp.issparse(other) and self.ndim in [1, 2]:
+            const = other @ self.const
+            coef = sparse_rmatmul_coef(self.shape, coo_matrix(other))
+        else:
+            other = check_numeric(other, toarray=True)
+            const = other @ self.const
+            coef = rmatmul_coef(self.shape, other, const.shape) 
+        
+        linear = coef @ self.linear
+        return Affine(self.model, linear, const)
+
+    @property
+    def T(self):
+
+        linear = tp_coef(self.shape) @ self.linear
+        const = self.const.T
+
+        return Affine(self.model, linear, const)
+
+    def __neg__(self):
+
+        return Affine(self.model, -self.linear, -self.const)
+
+    def __add__(self, other):
+
+        if isinstance(other, Real):
+            const = self.const + other
+            linear = self.linear
+        elif isinstance(other, np.ndarray):
+            const = self.const + other
+            shape = const.shape
+            if self.shape != shape:
+                linear = (self * np.ones(shape)).linear
+            else:
+                linear = self.linear
+        else:
+            other = other.to_affine()
+            if self.model is not other.model:
+                raise ValueError("Models of operands mismatch.")
+            const = self.const + other.const
+            shape = const.shape
+            if self.shape != shape:
+                left_linear = (self * np.ones(shape)).linear
+            else:
+                left_linear = self.linear
+            if other.shape != shape:
+                right_linear = (other * np.ones(shape)).linear
+            else:
+                right_linear = other.linear
+
+            linear = left_linear + right_linear
+
+        return Affine(self.model, linear, const)
+
+    def __radd__(self, other):
+
+        return self.__add__(other)
+
+    def __sub__(self, other):
+
+        return self.__add__(-other)
+
+    def __rsub__(self, other):
+
+        return (-self).__add__(other)
+
+    def reshape(self, shape):
+        """
+        Return the reshaped affine expression.
+
+        Parameters
+        ----------
+        shape : int, tuple
+            The new shape of the affine expression.
+
+        Returns
+        -------
+        affine : rsome.gcp.Affine
+            The reshaped affine expression.
+        
+        >>> from rsome import demod as dm
+        >>> model = dm.Model()
+        >>> x = model.var((2, 3))
+        >>> y = model.var(9)
+        >>> (x + 2).reshape(6)
+        6 affine expressions
+        >>> (3 * y).reshape((3, 3))
+        3x3 affine expressions
+        """
+
+        const = self.const.reshape(shape)
+
+        return Affine(self.model, self.linear, const)
+
+    def sum(self, axis=None):
+        """
+        Return the sum of the affine expression along the given axis.
+
+        Parameters
+        ----------
+        axis : int, tuple, optional
+            The axis along which the sum is computed. If None, the sum of all
+            elements is returned. If specified as an integer or a tuple of
+            integers, the sum is computed along the specified axis or axes.
+
+        Returns
+        -------
+        affine : rsome.gcp.Affine
+            The affine expression representing the summation.
+
+        >>> from rsome import demod as dm
+        >>> model = dm.Model()
+        >>> x = model.var((2, 3))
+        >>> (x + 1).sum()
+        an affine expression
+        >>> (2 * x).sum(axis=0)
+        3 affine expressions
+        >>> (x + 1).sum(axis=1)
+        2 affine expressions
+        """
+
+        const = self.const.sum(axis=axis)
+        if self.size == 0:
+            linear = csr_matrix((1, self.linear.shape[1]))
+        else:
+            linear = sum_coef(self.shape, axis) @ self.linear
+
+        return Affine(self.model, linear, const)
+
+    def cumsum(self, axis=None):
+        """
+        Return the cumulative sum of the affine expression along the given
+        axis.
+
+        Parameters
+        ----------
+        axis : int, tuple, optional
+            The axis along which the cumulative sum is computed. The default
+            (None) is to compute the cumsum over the flattened array.
+
+        Returns
+        -------
+        affine : rsome.gcp.Affine
+            The affine expression representing the cumulative summation.
+        """
+
+        const = np.cumsum(self.const, axis=axis)
+        if self.size == 0:
+            linear = csr_matrix((1, self.linear.shape[1]))
+        else:
+            linear = cumsum_coef(self.shape, axis) @ self.linear
+
+        return Affine(self.model, linear, const)
+
+    def __le__(self, other):
+
+        left = self - other
+
+        return LinConstr(left.model, left.linear, left.const, 0)
+
+    def __ge__(self, other):
+
+        left = other - self
+
+        return LinConstr(left.model, left.linear, left.const, 0)
+
+    def __eq__(self, other):
+
+        left = other - self
+
+        return LinConstr(left.model, left.linear, left.const, 1)
+
+    def __rshift__(self, other):
+
+        left = self - other
+        if len((left.shape)) != 2:
+            raise ValueError(
+                "Only two-dimensional arrays can be used in linear matrix "
+                "inequalities."
+            )
+        if left.shape[0] != left.shape[1]:
+            raise ValueError(
+                "Only squared matrix can be used in linear matrix "
+                "inequalities."
+            )
+
+        return LMIConstr(left.model, left.linear, left.const)
+
+    def __lshift__(self, other):
+
+        return (-self).__rshift__(-other)
+
+
+class LinConstr:
+    """
+    The LinConstr class creates a linear constraint object.
+    """
+
+    def __init__(self, model, linear, const, sense):
+        """
+        Create a linear constraint object.
+
+        Parameters
+        ----------
+        model : Model
+            The model to which the constraint belongs.
+        linear : csr_matrix
+            The coefficient matrix of the linear constraint.
+        const : np.ndarray
+            The constant term of the linear constraint.
+        sense : int or np.ndarray
+            The sense of the linear constraint. The value 0 represents
+            inequalities and 1 represents equalities.
+
+        Returns
+        -------
+        constr : rsome.gcp.LinConstr
+            A linear constraint object.
+        """
+
+        self.model = model
+        self.linear = linear
+        self.const = const
+        if isinstance(sense, np.ndarray):
+            self.sense = sense
+        else:
+            self.sense = np.array([sense] * linear.shape[0])
+
+    def __repr__(self):
+
+        size = self.linear.shape[0]
+        if (self.sense == 1).all():
+            ctype = 'equality'
+        elif (self.sense == 0).all():
+            ctype = 'inequality'
+        else:
+            ctype = 'equality/inequality'
+
+        if size == 1:
+            return f"a linear {ctype} constraint"
+        else:
+            return f"{size} linear {ctype} constraints"
+
+class LMIConstr:
+    """
+    The LMIConstr class creates a linear matrix inequality object.
+    """
+
+    def __init__(self, model, linear, const, equal=True):
+        """
+        Create a linear matrix inequality object.
+
+        Parameters
+        ----------
+        model : Model
+            The model to which the constraint belongs.
+        linear : csr_matrix
+            The coefficient matrix of the linear matrix inequality.
+        const : np.ndarray
+            The constant term of the linear matrix inequality.
+        equal : bool, optional
+            If True, additional linear equality constraints are added to 
+            enforce the upper and lower triangular elements are the same.
+
+        Returns
+        -------
+        constr : rsome.gcp.LMIConstr
+            A linear matrix inequality object.
+        """
+
+        self.model = model
+        self.linear = linear
+        self.const = const
+        dim = int(linear.shape[0] ** 0.5)
+        if dim**2 != linear.shape[0]:
+            raise ValueError(
+                "Expression used in Linear matrix inequality can only be "
+                "square matrices.")
+        self.dim = dim
+        self.equal = equal
+
+    def __repr__(self):
+
+        dim = self.dim
+
+        return f"a {dim} x {dim} linear matrix inequality"
+
+class Bounds:
+    """
+    The Bounds class creates a variable bound (nonnegative or nonpositive) 
+    constraint object.
+    """
+
+    def __init__(self, model, indices, btype):
+        """
+        Create a variable bound constraint object.
+
+        Parameters
+        ----------
+        model : Model
+            The model to which the constraint belongs.
+        indices : array-like
+            The indices of the bounded variables.
+        btype : str
+            The type of bound. The value ``'UB'`` represents nonpositive, as 
+            the upper bounds are zeros, and ``'LB'`` represents nonnegative, 
+            as the lower bounds are zeros.
+
+        Returns
+        -------
+        bounds : rsome.gcp.Bounds
+            A variable bound constraint object.
+        """
+
+        self.model = model
+        self.indices = indices
+        self.btype = btype
+
+class SOCDomain:
+    """
+    The SOCDomain class creates a second-order cone constraint object. 
+    """
+
+    def __init__(self, model, idx_inner, idx_outer):
+        """
+        Create a second-order cone constraint object.
+
+        Parameters
+        ----------
+        model : Model
+            The model to which the constraint belongs.
+        idx_inner : array-like
+            The indices of the variables in the inner part of the cone.
+        idx_outer : int
+            The index of the variable in the outer part of the cone.
+
+        Returns
+        -------
+        soc : rsome.gcp.SOCDomain
+            A second-order cone constraint object.
+        """
+
+        self.model = self
+        self.idx_inner = idx_inner
+        self.idx_outer = idx_outer
+
+class ECDomain:
+    """
+    The ECDomain class creates an exponential cone constraint object.
+    """
+
+    def __init__(self, model, idx):
+        """
+        Create an exponential cone constraint object.
+
+        Parameters
+        ----------
+        model : Model
+            The model to which the constraint belongs.
+        idx : array-like
+            The indices of the variables in the exponential cone constraint.
+
+        Returns
+        -------
+        ec : rsome.gcp.ECDomain
+            An exponential cone constraint object.
+        """
+
+        self.model = self
+        self.idx = idx
+
+class GCProg:
+    """
+    The GCProg class creates a convex conic optimization program object.
+    """
+
+    def __init__(self, linear, rconst, sense, lmi,
+                 vtype, ub, lb, qmat, xmat, obj):
+        """
+        Create a convex conic optimization program object.
+
+        Parameters
+        ----------
+        linear : csr_matrix
+            The coefficient matrix of linear constraints.
+        rconst : np.ndarray
+            The constant terms of linear constraints.
+        sense : np.ndarray
+            The senses of linear constraints. The value 0 represents
+            inequalities and 1 represents equalities.
+        lmi : list
+            The positive semidefinite cone constraints. Each element is a
+            dictionary with keys ``'linear'``, ``'const'``, and ``'dim'``.
+        vtype : np.ndarray
+            The types of decision variables. The value ``'C'`` represents
+            continuous variables, ``'B'`` represents binary variables, and
+            ``'I'`` represents general integer variables.
+        ub : np.ndarray
+            The upper bounds of decision variables.
+        lb : np.ndarray
+            The lower bounds of decision variables.
+        qmat : list
+            The second-order cone constraints. Each element is a list of
+            variable indices defining one cone constraint.
+        xmat : list
+            The exponential cone constraints. Each element is a list of
+            variable indices defining one cone constraint.
+        obj : np.ndarray
+            The coefficients of the objective function.
+
+        Returns
+        -------
+        program : rsome.gcp.GCProg
+            A convex conic optimization program object.
+        """
+
+        self.obj = obj
+        self.linear = linear
+        self.const = rconst
+        self.sense = sense
+        self.vtype = vtype
+        self.ub = ub
+        self.lb = lb
+        self.qmat = qmat
+        self.xmat = xmat
+        self.lmi = lmi
+    
+    def copy(self):
+        
+        return GCProg(
+            self.linear.copy(), self.const.copy(), self.sense.copy(),
+            self.lmi.copy(), self.vtype.copy(), self.ub.copy(),
+            self.lb.copy(), self.qmat.copy(), self.xmat.copy(),
+            self.obj.copy()
+        )
+
+    def __repr__(self):
+
+        linear = self.linear
+        nc, nb, ni = (sum(self.vtype == 'C'),
+                      sum(self.vtype == 'B'),
+                      sum(self.vtype == 'I'))
+        nineq, neq = sum(self.sense == 0), sum(self.sense == 1)
+        nnz = self.linear.indptr[-1]
+
+        string = (
+            '=============================================\n'
+            f'Number of variables:           {linear.shape[1]}\n'
+            f'Continuous/binaries/integers:  {nc}/{nb}/{ni}\n'
+            '---------------------------------------------\n'
+            f'Number of linear constraints:  {linear.shape[0]}\n'
+            f'Inequalities/equalities:       {nineq}/{neq}\n'
+            f'Number of coefficients:        {nnz}\n'
+            '---------------------------------------------\n'
+            f'Number of SOC constraints:     {len(self.qmat)}\n'
+            '---------------------------------------------\n'
+            f'Number of ExpCone constraints: {len(self.xmat)}\n'
+            '---------------------------------------------\n'
+            f'Number of PSCone constraints:  {len(self.lmi)}\n'
+            '=============================================\n'
+        )
 
         return string
 
-    def showec(self):
-
-        n = len(self.xmat)
-
-        if n == 0:
-            return None
-
-        indices = np.concatenate([item for item in self.xmat])
-        values = [1, 2, 3] * n
-        indptr = range(0, 3*n+1, 3)
-
-        var_names = ['x{0}'.format(i)
-                     for i in range(1, self.linear.shape[1] + 1)]
-        constr_names = ['EC{0}'.format(j)
-                        for j in range(1, n + 1)]
-        table = pd.DataFrame(sp.csr_matrix((values, indices, indptr),
-                             (n, self.linear.shape[1])).todense(),
-                             index=constr_names, columns=var_names)
-        table['sense'] = ['-'] * n
-        table['constant'] = ['-'] * n
-
-        return table
-
-    def showlmi(self):
-
-        n = len(self.lmi)
-        if n == 0:
-            return None
-
-        linear_list = []
-        num_col = self.linear.shape[1]
-        for c in self.lmi:
-            each_linear = c['linear']
-            if each_linear.shape[1] < num_col:
-                each_linear.resize((each_linear.shape[0], num_col))
-            linear_list.append(each_linear)
-
-        left = sp.vstack(linear_list).toarray()
-
-        right = np.concatenate([c['const'].flatten() for c in self.lmi])
-
-        var_names = ['x{0}'.format(i)
-                     for i in range(1, self.linear.shape[1] + 1)]
-
-        constr_names = np.concatenate([[f'PSDC{i+1}'] * (c['dim'] ** 2)
-                                       for i, c in enumerate(self.lmi)])
-
-        table = pd.DataFrame(left, columns=var_names, index=constr_names)
-
-        table['sense'] = '>>'
-        table['constant'] = right
-
-        return table
 
     def show(self):
         """
-        Returns a pandas.DataFrame that summarizes the information on the
-        optimization problem.
+        Return the program in a tabular form.
+
+        The returned table includes the objective function, linear
+        constraints, second-order cone constraints, exponential cone
+        constraints, positive semidefinite cone constraints, and variable
+        bounds and types.
+
+        Returns
+        -------
+        table : pd.DataFrame
+            A table representation of the program.
         """
 
-        table = self.showlc()
-        obj_row = pd.DataFrame(self.obj.reshape((1, self.obj.size)),
-                               columns=table.columns[:-2], index=['Obj'])
-        table = pd.concat([obj_row, table], axis=0)
+        var_names = ['x{0}'.format(i)
+                     for i in range(1, self.linear.shape[1] + 1)]
+        constr_names = ['LC{0}'.format(j)
+                        for j in range(1, self.linear.shape[0] + 1)]
+        table = pd.DataFrame(self.linear.todense(), columns=var_names,
+                             index=constr_names)
+        table['Sense'] = ['==' if sense else '<=' for sense in self.sense]
+        table['Constant'] = self.const
 
-        table_qc = self.showqc()
-        if table_qc is not None:
-            table = pd.concat([table, table_qc], axis=0)
-        table_ec = self.showec()
-        if table_ec is not None:
-            table = pd.concat([table, table_ec], axis=0)
-        table_lmi = self.showlmi()
-        if table_lmi is not None:
-            table = pd.concat([table, table_lmi], axis=0)
+        obj_row = pd.DataFrame(
+            self.obj.reshape((1, self.obj.size)),
+            columns=table.columns[:-2], index=['Obj']
+        )
+        ub = pd.DataFrame(
+            self.ub.reshape((1, self.ub.size)),
+            columns=table.columns[:-2], index=['UB']
+        )
+        lb = pd.DataFrame(
+            self.lb.reshape((1, self.lb.size)),
+            columns=table.columns[:-2], index=['LB']
+        )
+        vtype = pd.DataFrame(
+            self.vtype.reshape((1, self.vtype.size)),
+            columns=table.columns[:-2], index=['Type']
+        )
+        if self.qmat:
+            n = len(self.qmat)
+            indices = np.concatenate([q for q in self.qmat])
+            values = np.concatenate([[-1.0] + [1.0]*(len(q)-1)
+                                     for q in self.qmat])
+            indptr = [0] * (n + 1)
+            for i in range(n):
+                indptr[i+1] = indptr[i] + len(self.qmat[i])
+            constr_names = ['QC{0}'.format(j) for j in range(1, n + 1)]
+            soc = pd.DataFrame(
+                csr_matrix(
+                    (values, indices, indptr),
+                    shape=(n, self.linear.shape[1])
+                ).todense(),
+                columns=var_names, index=constr_names
+            )
+        else:
+            soc = pd.DataFrame([])
 
-        ub = pd.DataFrame(self.ub.reshape((1, self.ub.size)),
-                          columns=table.columns[:-2], index=['UB'])
-        lb = pd.DataFrame(self.lb.reshape((1, self.lb.size)),
-                          columns=table.columns[:-2], index=['LB'])
-        vtype = pd.DataFrame(self.vtype.reshape((1, self.vtype.size)),
-                             columns=table.columns[:-2], index=['Type'])
-        table = pd.concat([table, ub, lb, vtype], axis=0)
+        if self.xmat:
+            n = len(self.xmat)
+            indices = np.concatenate([e for e in self.xmat])
+            values = np.concatenate([[1.0]*(len(e)) for e in self.xmat])
+            indptr = [0] * (n + 1)
+            for i in range(n):
+                indptr[i+1] = indptr[i] + len(self.xmat[i])
+            constr_names = ['EC{0}'.format(j) for j in range(1, n + 1)]
+            xpc = pd.DataFrame(
+                csr_matrix(
+                    (values, indices, indptr),
+                    shape=(n, self.linear.shape[1])
+                ).todense(),
+                index=constr_names, columns=var_names
+            )
+        else:
+            xpc = pd.DataFrame([])
 
-        return table.fillna('-')
+        if self.lmi:
+            linear_list = []
+            for c in self.lmi:
+                linear_list.append(c['linear'])
 
-    def to_socp(self, degree=4, cuts=(-30, 60)):
+            left = sp.vstack(linear_list).toarray()
 
-        num_vars = 1 + 4 + degree + 3
-        num_cols = num_vars + (3 + degree)*3
+            right = np.concatenate([c['const'].flatten() for c in self.lmi])
 
-        t_idx = 0
-        x_idx = [1, 2]
-        alpha_idx = [3, 4]
-        fgh_idx = [5, 6, 7]
-        v_idx = list(range(8, 8 + degree))
+            var_names = ['x{0}'.format(i)
+                         for i in range(1, self.linear.shape[1] + 1)]
 
-        data = [1]
-        row_idx = [0]
-        col_idx = [0]
-        row_count = 1
+            name_items = [[f'PSDC{i+1}'] * (c['dim'] ** 2)
+                          for i, c in enumerate(self.lmi)]
+            constr_names = np.concatenate(name_items)
 
-        data += [1]*4
-        row_idx += [1, 1, 2, 2]
-        col_idx += x_idx + alpha_idx
-        row_count += 2
+            psdc = pd.DataFrame(left, columns=var_names, index=constr_names)
 
-        data += [20/2**degree/24, 23/24, 0.25, 1/24, -1]
-        row_idx += [row_count]*5
-        col_idx += [x_idx[1], alpha_idx[1], fgh_idx[0], fgh_idx[2], v_idx[0]]
-        row_count += 1
+            psdc['Sense'] = '>>'
+            psdc['Constant'] = right
+        else:
+            psdc = pd.DataFrame([])
 
-        cut_lower, cut_upper = cuts
-        data += [1, -cut_lower, 1, -cut_upper, -1, cut_lower]
-        row_idx += list(np.array([0, 0, 1, 1, 2, 2]) + row_count)
-        col_idx += [x_idx[0], alpha_idx[0], x_idx[1],
-                    alpha_idx[1], x_idx[1], alpha_idx[1]]
-        row_count += 3
+        table = pd.concat(
+            [obj_row, table, soc, xpc, psdc, ub, lb, vtype],
+            axis=0
+        )
 
-        here = num_vars
-        ones = [-1, -1, 1]
-        data += [0.5, -0.5, 1/2**degree, -0.5, -0.5] + ones
-        row_idx += list(np.array([0, 0, 1, 2, 2] + list(range(3))) + row_count)
-        col_idx += [alpha_idx[1], fgh_idx[0], x_idx[1],
-                    alpha_idx[1], fgh_idx[0]] + list(range(here, here+3))
-        here += 3
-        row_count += 3
+        return table.astype('object').fillna('-')
 
-        data += [0.5, -0.5, 1/2**degree, 1, -0.5, -0.5] + ones
-        row_idx += list(np.array([0, 0, 1, 1, 2, 2] + list(range(3))) + row_count)
-        col_idx += [alpha_idx[1], fgh_idx[1], x_idx[1], alpha_idx[1],
-                    alpha_idx[1], fgh_idx[1]] + list(range(here, here+3))
-        here += 3
-        row_count += 3
+    def solve(self, solver=None, display=True, log=False, params={}):
+        """
+        Solve the program.
 
-        data += [0.5, -0.5, 1, -0.5, -0.5] + ones
-        row_idx += list(np.array([0, 0, 1, 2, 2] + list(range(3))) + row_count)
-        col_idx += [alpha_idx[1], fgh_idx[2], fgh_idx[1],
-                    alpha_idx[1], fgh_idx[2]] + list(range(here, here+3))
-        here += 3
-        row_count += 3
+        Parameters
+        ----------
+        solver : str or function object, optional
+            The solver to be used for solving the program. If unspecified, a
+            default solver will be selected based on the program's properties.
+            It can also be specified as a string, which can be ``'scipy'``,
+            ``'ecos'``, ``'clarabel'``, ``'gurobi'``, ``'mosek'``, or
+            ``'copt'``. A custom solver object with a ``solve`` method is
+            also accepted.
+        display : bool, optional
+            If True, the solution status and time will be displayed.
+        log : bool, optional
+            If True, the solver log will be displayed.
+        params : dict, optional
+            The parameters to be passed to the solver. The keys of the
+            dictionary should be the names of the parameters, and the values
+            should be the values of the parameters.
 
-        for d in range(degree - 1):
-            data += [0.5, -0.5, 1, -0.5, -0.5] + ones
-            row_idx += list(np.array([0, 0, 1, 2, 2] + list(range(3))) + row_count)
-            col_idx += [alpha_idx[1], v_idx[d+1], v_idx[d],
-                        alpha_idx[1], v_idx[d+1]] + list(range(here, here+3))
-            here += 3
-            row_count += 3
+        Returns
+        -------
+        solution : rsome.solvers.solution.Solution
+            The solution object returned by the solver.
+        """
 
-        data += [0.5, -0.5, 1, -0.5, -0.5] + ones
-        row_idx += list(np.array([0, 0, 1, 2, 2] + list(range(3))) + row_count)
-        col_idx += [alpha_idx[1], t_idx, v_idx[-1],
-                    alpha_idx[1], t_idx] + list(range(here, here+3))
-        here += 3
-        row_count += 3
+        if not solver:
+            sol_fun = def_solver.solve
+        elif isinstance(solver, str):
+            try:
+                solver_dict = {'scipy': lpg, 'ecos': eco, 'clarabel': clb,
+                               'gurobi': grb, 'mosek': msk, 'copt': cpt}
+                sol_fun = solver_dict[solver.lower()].solve
+            except KeyError:
+                raise KeyError("Unknown solver.")
+        else:
+            sol_fun = solver.solve
 
-        more_linear = sp.csr_matrix((data, (row_idx, col_idx)),
-                                    shape=(row_count, num_cols))
-        more_sense = [0] + [1]*2 + [0]*4 + [1, 1, 0]*(3 + degree)
-        more_const = np.zeros(row_count)
-        more_lb = - np.ones(num_cols) * np.inf
-        more_lb[alpha_idx + fgh_idx + v_idx] = 0
-        for d in range(3 + degree):
-            more_lb[num_vars + d*3 + 2] = 0
-
-        left_width = self.linear.shape[1]
-        qmat = self.qmat
-        lmi = self.lmi
-
-        linear = self.linear
-        const = self.const
-        sense = self.sense
-        ub = self.ub
-        lb = self.lb
-        obj = self.obj
-        vtype = self.vtype
-        right_width = more_linear.shape[1]
-        for xm in self.xmat:
-            left_width = linear.shape[1]
-            # print(left_width)
-            left_linear = sp.csr_matrix((-np.ones(3),
-                                         (range(3), [xm[1], xm[0], xm[2]])),
-                                        shape=(row_count, left_width))
-            linear = vert_comb(linear, sp.hstack((left_linear, more_linear)))
-            # print(linear.shape)
-            const = np.concatenate((const, more_const))
-            sense = np.concatenate((sense, more_sense))
-            ub = np.concatenate((ub, np.ones(right_width) * np.inf))
-            lb = np.concatenate((lb, more_lb))
-            obj = np.concatenate((obj, np.zeros(right_width)))
-            vtype = np.concatenate((vtype, np.array(['C']*right_width)))
-
-            qmat += [list(left_width + num_vars + np.array([2, 1, 0]) + q*3)
-                     for q in range(3+degree)]
-
-        # return SOCProg(linear, const, sense, vtype, ub, lb, qmat, obj)
-        return GCProg(linear, const, sense, vtype, ub, lb, qmat, [], lmi, obj)
+        return sol_fun(self, display, log, params)

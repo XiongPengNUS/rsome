@@ -1,0 +1,5 @@
+Sphinx==9.2.0
+myst-nb==1.4.0
+sphinx-design==0.8.0
+sphinxcontrib-bibtex==2.7.0
+pydata-sphinx-theme==0.24.0

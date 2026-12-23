@@ -7,58 +7,128 @@
 [![Commit activity](https://img.shields.io/github/commit-activity/m/xiongpengnus/rsome)](https://github.com/XiongPengNUS/rsome/graphs/commit-activity)
 [![Last commit](https://img.shields.io/github/last-commit/xiongpengnus/rsome)](https://github.com/XiongPengNUS/rsome/graphs/commit-activity)
 [![tests](https://github.com/XiongPengNUS/rsome/actions/workflows/test.yml/badge.svg)](https://github.com/XiongPengNUS/rsome/actions/workflows/test.yml)
-[![Docs](https://github.com/XiongPengNUS/rsome/actions/workflows/pages/pages-build-deployment/badge.svg?label=Docs)](https://github.com/XiongPengNUS/rsome/actions/workflows/pages/pages-build-deployment)
+[![Docs](https://github.com/XiongPengNUS/rsome/actions/workflows/pages.yml/badge.svg?label=Docs)](https://github.com/XiongPengNUS/rsome/actions/workflows/pages.yml)
 [![Project Status: Active - The project has reached a stable, usable state and is being actively developed.](http://www.repostatus.org/badges/latest/active.svg)](http://www.repostatus.org/#active)
 ![GitHub closed issues](https://img.shields.io/github/issues-closed/XiongPengNUS/rsome)
 ![GitHub issues](https://img.shields.io/github/issues-raw/XiongPengNUS/rsome)
 
 - Website: [RSOME for Python](https://xiongpengnus.github.io/rsome/)
-- PyPI: [RSOME 1.3.1](https://pypi.org/project/rsome/)
+- PyPI: [RSOME 2.0.0](https://pypi.org/project/rsome/)
+- License: [GNU General Public License v3.0 only](https://github.com/XiongPengNUS/rsome/blob/master/LICENSE.md)
 
 RSOME (Robust Stochastic Optimization Made Easy) is an open-source Python package for generic modeling of optimization problems (subject to uncertainty). Models in RSOME are constructed by variables, constraints, and expressions that are formatted as N-dimensional arrays. These arrays are consistent with the NumPy library in terms of syntax and operations, including broadcasting, indexing, slicing, element-wise operations, and matrix calculation rules, among others. In short, RSOME provides a convenient platform to facilitate developments of robust optimization models and their applications.
 
 ## Content
 
-- [Installation](#section2)
+- [Installation via PyPI](#section1)
+- [Dependencies](#section2)
 - [Solver interfaces](#section3)
-- [Getting started](#section4)
-- [Team](#section5)
-- [Citation](#section6)
+- [Citation](#section4)
 
-## Installation <a id="section2"></a>
+## Installation via PyPI <a id="section1"></a>
 
-The RSOME package can be installed by using the <code>pip</code> command:
-***
-**`pip install rsome`**
-***
+The RSOME package can be installed with the `pip` command:
 
-### Solver interfaces <a id="section3"></a>
+```console
+pip install rsome
+```
 
-The RSOME package transforms robust or distributionally robust optimization models into deterministic linear or conic programming problems, and solved by external solvers. Details of compatible solvers and their interfaces are presented in the following table.
+regardless of the versions of Python or the operating systems.
 
-| Solver | License  type | Required version | RSOME interface | Second-order cone constraints| Exponential cone constraints | Semidefiniteness constraints
-|:-------|:--------------|:-----------------|:----------------|:------------------------|:---------------------|:--------------|
-|[scipy.optimize](https://docs.scipy.org/doc/scipy/reference/optimize.html)| Open-source | >= 1.9.0 | `lpg_solver` | No | No | No |
-|[CyLP](https://github.com/coin-or/cylp)| Open-source | >= 0.9.0 | `clp_solver` | No | No | No |
-|[OR-Tools](https://developers.google.com/optimization/install) | Open-source | >= 7.5.7466 | `ort_solver` | No | No | No |
-|[ECOS](https://github.com/embotech/ecos-python) | Open-source | >= 2.0.10 | `eco_solver` | Yes | Yes | No |
-|[Gurobi](https://www.gurobi.com/documentation/9.0/quickstart_mac/ins_the_anaconda_python_di.html)| Commercial | >= 9.1.0 | `grb_solver` | Yes | No | No |
-|[Mosek](https://docs.mosek.com/9.2/pythonapi/install-interface.html) | Commercial | >= 10.0.44 | `msk_solver` | Yes | Yes | Yes |
-|[CPLEX](https://www.ibm.com/support/knowledgecenter/en/SSSA5P_12.8.0/ilog.odms.cplex.help/CPLEX/GettingStarted/topics/set_up/Python_setup.html) | Commercial | >= 12.9.0.0 | `cpx_solver` | Yes | No | No |
-|[COPT](https://www.shanshu.ai/copt) | Commercial | >= 7.2.2 | `cpt_solver` | Yes | Yes | Yes |
+The following linear optimization problem
 
-## Getting started <a id="section4"></a>
+$$
+\begin{aligned}
+\max~&0.2x_1 + 0.4x_2 + 0.3x_3 \\
+\text{s.t.}~&\|\pmb{x}\|_2 \leq 1
+\end{aligned}
+$$
 
-Documents of RSOME are provided as follows:
-- [RSOME quick start](https://xiongpengnus.github.io/rsome/)
-- [RSOME users guide](https://xiongpengnus.github.io/rsome/user_guide)
-- [Application examples](https://xiongpengnus.github.io/rsome/examples)
+can be implemented as follows to test the installation of the RSOME package.
 
-## Team <a id="section5"></a>
+```python
+import numpy as np
+from rsome import ro                # import the ro modeling tool
 
-RSOME is a software project supported by Singapore Ministry of Education Tier 3 Grant *Science of Prescriptive Analytics*. It is primarly developed and maintained by [Zhi Chen](https://www.bschool.cuhk.edu.hk/staff/chen-zhi/), [Melvyn Sim](https://bizfaculty.nus.edu.sg/faculty-details/?profId=127), and [Peng Xiong](https://bizfaculty.nus.edu.sg/faculty-details/?profId=543). Many other researchers, including Erick Delage, Zhaowei Hao, Long He, Zhenyu Hu, Jun Jiang, Brad Sturt, Qinshen Tang, as well as anonymous users and paper reviewers, have helped greatly in the way of developing RSOME.
+c = np.array([0.2, 0.4, 0.3])       # coefficients of the objective function
 
-## Citation <a id="section6">
+model = ro.Model()                  # create a Model object
+x = model.dvar(3)                   # define x as an array of three variables
+
+model.max(c @ x)                    # maximize the objective function
+model.st(x.norm() <= 1)             # specify the constraint
+
+model.solve()                       # solve the model by the default solver
+```
+```
+Being solved by ECOS 2.0.14...
+Solution status: Optimal solution found
+Running time: 0.0001s
+```
+
+If the installation is successful, the problem will be solved by the default `ECOS` solver (see the documentation [here](https://github.com/embotech/ecos-python)) as it is a second-order cone program, and the solution status and running time will be printed. We can then access the optimal solution and the corresponding objective value can be attained by the `get()` method.
+
+```python
+print(f'x: {x.get()}')
+print(f'Objective: {model.get()}'.format())
+```
+```
+x: [0.37139068 0.74278135 0.55708601]
+Objective: 0.5385164806182464
+```
+
+## Dependencies <a id="section1"></a>
+
+The minimum dependencies of the current version of RSOME are:
+
+- [Python](https://www.python.org/) >= 3.12
+- [Pandas](https://pandas.pydata.org/) >= 0.25.0
+- [NumPy](https://numpy.org/) >= 1.26.4
+- [Numba](https://numba.pydata.org) >= 0.65.1
+- [SciPy](https://scipy.org/) >= 1.17.1
+- [ECOS](https://github.com/embotech/ecos) >= 2.0.10
+- [Clarabel](https://clarabel.org/stable/) >= 0.11.0
+
+The installation of commercial solvers is optional and the details can be found below.
+
+## Solver Interfaces
+
+
+RSOME offers interfaces for a range of open-source and commercial solvers. The open-source solvers like the Scipy linear solver, ECOS and Clarabel are installed with RSOME as its dependencies. However, commercial solvers requires additional installation steps. Please refer to the following table that directs you to their respective websites with installation instructions.
+
+| Solver | License | Name | RSOME Interface | 
+|:-------|:-----------|:------|:----------------|
+|[SciPy >= 1.17.1](https://docs.scipy.org/doc/scipy/reference/optimize.html) | Open-source | `'scipy'` | `lpg_solver` |
+|[ECOS >= 2.0.10](https://github.com/embotech/ecos-python) | Open-source | `'ecos'` | `eco_solver` |
+|[Clarabel >= 0.11.0](https://github.com/oxfordcontrol/Clarabel.jl) | Open-source | `'clarabel'` | `clb_solver` |
+|[Gurobi >= 11.0.0](https://www.gurobi.com/) | Commercial | `'gurobi'` | `grb_solver` |
+|[Mosek >= 10.0.44](https://www.mosek.com/) | Commercial | `'mosek'` | `msk_solver` |
+|[COPT >= 7.0.3](https://www.shanshu.ai/copt) | Commercial | `'copt'` | `cpt_solver` |
+
+Consider the commercial COPT solver as an example; once successfully installed, it can be applied to solve the RSOME model via the imported solver interface object or the solver name `'copt'`.
+
+```python
+from rsome import cpt_solver as cpt
+
+model.solve(cpt)             # Use the COPT solver interface cpt_solver
+```
+```
+Being solved by COPT 8.0.5...
+Solution status: 1
+Running time: 0.0088s
+```
+
+```python
+model.solve('copt')          # Use the solver name 'copt'
+```
+```
+Being solved by COPT 8.0.5...
+Solution status: 1
+Running time: 0.0022s
+```
+
+
+## Citation <a id="section4">
 
 If you use RSOME in your research, please cite our papers:
 

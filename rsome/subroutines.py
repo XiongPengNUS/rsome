@@ -1,274 +1,353 @@
 import numpy as np
 import scipy.sparse as sp
-from numbers import Real
-from scipy.sparse import csr_matrix
-from collections.abc import Iterable
+
+from scipy.sparse import csr_matrix, coo_matrix
+from numba import jit
 
 
-def flat(a_list):
-    flat_list = []
-    for item in a_list:
-        if isinstance(item, Iterable):
-            flat_list.extend(flat(item))
-        else:
-            flat_list.append(item)
+convex_methods = ['abs',
+                  'norm', 'square', 'sumsqr', 'quolin', 'power',
+                  'gmean', 'rootdet',
+                  'pexp', 'plog', 'entropy', 'softplus']
 
-    return flat_list
+def check_numeric(array, toarray=False):
 
-
-def sparse_mul(ndarray, affine):
-
-    array_ones = np.ones(ndarray.shape, dtype='int')
-    affine_ind = np.arange(affine.size, dtype='int').reshape(affine.shape)
-    affine_ones = np.ones(affine.shape, dtype='int')
-
-    index = (array_ones * affine_ind).flatten()
-    values = (ndarray * affine_ones).flatten()
-
-    size = index.size
-
-    return csr_matrix((values, (np.arange(size), index)),
-                      shape=(size, affine.size))
-
-
-def diag_comb(upper, lower):
-
-    data = np.concatenate((upper.data, lower.data))
-    indices = np.concatenate((upper.indices, upper.shape[1] + lower.indices))
-    indptr = np.concatenate((upper.indptr[:-1], upper.indptr[-1] + lower.indptr))
-
-    return csr_matrix((data, indices, indptr),
-                      shape=np.array(upper.shape)+np.array(lower.shape))
-
-
-def vert_comb(upper, lower):
-
-    data = np.concatenate((upper.data, lower.data))
-    indices = np.concatenate((upper.indices, lower.indices))
-    indptr = np.concatenate((upper.indptr[:-1], upper.indptr[-1] + lower.indptr))
-
-    shape = upper.shape[0] + lower.shape[0], max([upper.shape[1], lower.shape[1]])
-    return csr_matrix((data, indices, indptr), shape=shape)
-
-
-def sp_matmul(ndarray, affine, shape):
-
-    size = int(np.prod(shape))
-
-    if len(shape) < 1:
-        return csr_matrix(ndarray)
-    else:
-        if len(affine.shape) == 1:
-            affine = affine.reshape((affine.size, 1))
-            row, col = shape[-1], 1
-        elif len(ndarray.shape) == 1:
-            ndarray = ndarray.reshape((1, ndarray.size))
-            row, col = 1, shape[-1]
-        else:
-            row, col = shape[-2], shape[-1]
-
-        inner = ndarray.shape[-1]
-
-        affine_index = np.arange(affine.size).reshape(affine.shape)
-        dim = len(affine.shape)
-        axes = list(range(dim-2)) + [dim-1, dim-2]
-        index = np.transpose(np.tile(affine_index, row), axes=axes).flatten()
-        index_rep = size // (len(index)//inner)
-        if index_rep > 1:
-            index = np.tile(index, index_rep)
-
-        data = np.tile(ndarray, col).flatten()
-        data_rep = size // (len(data)//inner)
-        if data_rep > 1:
-            data = np.tile(data, data_rep)
-
-        indptr = [inner*i for i in range(size+1)]
-
-        return csr_matrix((data, index, indptr), shape=[size, affine.size])
-
-
-def sp_lmatmul(ndarray, affine, shape):
-
-    size = int(np.prod(shape))
-
-    if len(shape) <= 0:
-        return csr_matrix(ndarray)
-    else:
-        if len(affine.shape) == 1:
-            affine = affine.reshape((1, affine.size))
-            row, col = 1, shape[-1]
-        elif len(ndarray.shape) == 1:
-            ndarray = ndarray.reshape((ndarray.size, 1))
-            row, col = shape[-1], 1
-        else:
-            row, col = shape[-2], shape[-1]
-
-        inner = affine.shape[-1]
-
-        affine_index = np.arange(affine.size).reshape(affine.shape)
-        index = np.tile(affine_index, col).flatten()
-        index_rep = size // (len(index)//inner)
-        if index_rep > 1:
-            index = np.tile(index, index_rep)
-
-        dim = len(ndarray.shape)
-        axes = list(range(dim-2)) + [dim-1, dim-2]
-        data = np.transpose(np.tile(ndarray, row), axes=axes).flatten()
-        data_rep = size // (len(data)//inner)
-        if data_rep > 1:
-            data = np.tile(data, data_rep)
-
-        indptr = [inner*i for i in range(size+1)]
-
-        return csr_matrix((data, index, indptr), shape=[size, affine.size])
-
-
-def sp_trans(affine):
-
-    index = np.arange(affine.size).reshape(affine.shape).T.flatten()
-    indptr = np.arange(affine.size + 1)
-    data = np.ones(affine.size)
-
-    return csr_matrix((data, index, indptr), shape=[affine.size, affine.size])
-
-
-def index_array(shape):
-
-    if isinstance(shape, tuple):
-        size = np.prod(shape)
-    else:
-        size = int(shape)
-        shape = int(shape),
-
-    return np.arange(size, dtype=int).reshape(shape)
-
-
-def array_to_sparse(array):
-
-    size = array.size
-    all_items = list(array.reshape((size, )))
-
-    indices = np.concatenate(tuple(item.indices for item in all_items))
-    data = np.concatenate(tuple([item.data for item in all_items]))
-    indices = indices[data != 0]
-    data = data[data != 0]
-
-    indptr = np.zeros(size+1)
-    for i in range(size):
-        indptr[1+i] = indptr[i] + all_items[i].count_nonzero()
-
-    return csr_matrix((data, indices, indptr), (size, all_items[0].shape[1]))
-
-
-def sv_to_csr(array):
-
-    if not isinstance(array, np.ndarray):
-        size = 1
-        all_items = [array]
-    else:
-        size = array.size
-        all_items = list(array.reshape((size, )))
-
-    indices = np.concatenate(tuple(item.index for item in all_items))
-    data = np.concatenate(tuple([item.value for item in all_items]))
-    nonzero = (data != 0)
-    indices = indices[nonzero]
-    data = data[nonzero]
-
-    indptr = np.zeros(size+1)
-    for i in range(size):
-        zero_counts = all_items[i].value.count(0)
-        indptr[1+i] = indptr[i] + len(all_items[i].value) - zero_counts
-
-    return csr_matrix((data, indices, indptr), (size, all_items[0].nvar))
-
-
-def check_numeric(array):
-
-    array = np.array(array.todense()) if sp.issparse(array) else array
-    # array = np.array([array]) if not isinstance(array, np.ndarray) else array
+    if toarray:
+        array = np.array(array.todense()) if sp.issparse(array) else array
+    array = np.array(array)
 
     if isinstance(array, np.ndarray):
-        if not isinstance(array.flat[0], np.number):
-            raise TypeError('Incorrect data type of arrays.')
-    elif not isinstance(array, Real):
-        raise TypeError('Incorrect data type of arrays.')
+        if not np.issubdtype(array.dtype, np.number):
+            raise TypeError("Incorrect data type of arrays.")
 
     return array
 
 
-def rso_broadcast(*args):
+def mul_coef(expr_shape, other):
 
-    arrays = [np.array(arg) if isinstance(arg, (Real, np.ndarray)) else arg.to_affine()
-              for arg in args]
+    expr_size = np.prod(np.array(expr_shape), dtype=np.int64)
 
-    indices = [np.arange(array.size).reshape(array.shape) for
-               array in arrays]
+    other_ones = np.ones(other.shape, np.int64)
+    expr_ind = np.arange(0, expr_size, 1, np.int64).reshape(expr_shape)
+    expr_ones = np.ones(expr_shape, np.int64)
 
-    arrays = [array.reshape(array.size) for array in arrays]
+    index = (other_ones * expr_ind).flatten().astype(int)
+    data = (other * expr_ones).flatten().astype(float)
 
-    bdc = np.broadcast(*indices)
-    outputs = [[item[i] for item, i in zip(arrays, index)] for index in bdc]
-
-    return outputs
-
-
-def add_linear(left, right):
-
-    if left.shape[1] > right.shape[1]:
-        right.resize((right.shape[0], left.shape[1]))
-    elif right.shape[1] > left.shape[1]:
-        left.resize((left.shape[0], right.shape[1]))
-
-    return left + right
+    return csr_matrix((data, (np.arange(index.size), index)),
+                      (index.size, expr_size))
 
 
-def event_dict(event_set):
+def sparse_matmul_coef(expr_shape, other):
 
-    output = {}
-    count = 0
-    for item in event_set:
-        for element in item:
-            output[element] = count
+    if len(expr_shape) == 1:
+        return other.T
+    elif len(expr_shape) == 2:
+        rep = expr_shape[0]
+        nrow, ncol = other.shape
+        size = np.prod(expr_shape, dtype=np.int64)
+        i = (other.col + ncol*np.arange(rep)[:, None]).flatten()
+        j = (other.row + nrow*np.arange(rep)[:, None]).flatten()
+        data = np.tile(other.data, rep)
+        return coo_matrix((data, (i, j)), shape=(rep*ncol, size))
+    else:
+        err = (
+            "Sparse matrix multiplication can only be applied to vectors and "
+            "matrices."
+        )
+        raise ValueError(err)
 
-        count += 1
 
-    return output
+def matmul_coef(expr_shape, other, out_shape):
 
+    out_size = int(np.prod(np.array(out_shape)))
+    expr_size = int(np.prod(np.array(expr_shape)))
 
-def comb_set(s1, s2):
+    if out_size == 1:
+        return csr_matrix(other.flatten())
 
-    d1 = event_dict(s1)
-    d2 = event_dict(s2)
-
-    dc = {item: str(d1[item]) + '-' + str(d2[item])
-          for item in range(len(d1))}
-
-    values = []
-    output = []
-    for key in dc:
-        if dc[key] in values:
-            index = values.index(dc[key])
-            output[index].append(key)
+    if len(expr_shape) > 1 and len(other.shape) > 1:
+        row, col = out_shape[-2], out_shape[-1]
+    else:
+        if len(expr_shape) == 1:
+            expr_shape = (1, expr_shape[0])
+            row, col = 1, out_shape[-1]
         else:
-            output.append([key])
-            values.append(dc[key])
+            other = other[:, None]
+            row, col = out_shape[-1], 1
 
-    return output
+    expr_ind = np.arange(expr_size).reshape(expr_shape)
+
+    inner = expr_shape[-1]
+    dim = len(other.shape)
+    index = np.tile(expr_ind, col).flatten().astype(int)
+    index_rep = out_size // (len(index)//inner)
+    if index_rep > 1:
+        index = np.tile(index, index_rep)
+    axes = list(range(dim-2)) + [dim-1, dim-2]
+    data = np.transpose(np.tile(other, row), axes=axes).flatten().astype(float)
+    data_rep = out_size // (len(data)//inner)
+    if data_rep > 1:
+        data = np.tile(data, data_rep)
+
+    indptr = [inner*i for i in range(out_size+1)]
+
+    return csr_matrix((data, index, indptr), shape=[out_size, expr_size])
 
 
-def E(expr):
-    """
-    The notion of the expectation of random variables and the worst-case
-    expected values
+def sparse_rmatmul_coef(expr_shape, other):
 
-    Notes
-    -----
-    This function is used to denote
-    1. the expected value of an random variable when specifying the
-    uncertainty set of expectations.
-    2. the worst-case expected value of an RSOME expression involving random
-    variables.
-    """
+    if len(expr_shape) == 1:
+        return other
+    elif len(expr_shape) == 2:
+        rep = expr_shape[1]
+        nrow = other.shape[0]
+        size = np.prod(expr_shape, dtype=np.int64)
+        i = (other.row[:, None]*rep + np.arange(rep)).flatten()
+        j = (other.col[:, None]*rep + np.arange(rep)).flatten()
+        data = (other.data[:, None] * np.ones(rep)).flatten()
+        return coo_matrix((data, (i, j)), shape=(rep*nrow, size))
+    else:
+        err = (
+            "Sparse matrix multiplication can only be applied to vectors and "
+            "matrices."
+        )
+        raise ValueError(err)
 
-    return expr.E
+def rmatmul_coef(expr_shape, other, out_shape):
+
+    out_size = int(np.prod(np.array(out_shape), dtype=np.int64))
+    expr_size = int(np.prod(np.array(expr_shape, dtype=np.int64)))
+
+    if out_size == 1:
+        return csr_matrix(other.flatten())
+
+    if len(expr_shape) > 1 and len(other.shape) > 1:
+        row, col = out_shape[-2], out_shape[-1]
+    else:
+        if len(expr_shape) == 1:
+            expr_shape = (expr_shape[0], 1)
+            row, col = out_shape[-1], 1
+        else:
+            other = other[None, :]
+            row, col = 1, out_shape[-1]
+
+    expr_ind = np.arange(expr_size).reshape(expr_shape)
+
+    inner = other.shape[-1]
+    dim = len(expr_shape)
+    axes = list(range(dim-2)) + [dim-1, dim-2]
+    index = np.transpose(np.tile(expr_ind, row),
+                         axes=axes).flatten().astype(int)
+    index_rep = out_size // (len(index)//inner)
+    if index_rep > 1:
+        index = np.tile(index, index_rep)
+    data = np.tile(other, col).flatten().astype(float)
+    data_rep = out_size // (len(data)//inner)
+    if data_rep > 1:
+        data = np.tile(data, data_rep)
+
+    indptr = [inner*i for i in range(out_size+1)]
+
+    return csr_matrix((data, index, indptr), shape=[out_size, expr_size])
+
+
+def tp_coef(expr_shape):
+
+    expr_size = int(np.prod(np.array(expr_shape), dtype=np.int64))
+
+    index = np.arange(expr_size).reshape(expr_shape).T.flatten().astype(int)
+    indptr = np.arange(expr_size + 1)
+    data = np.ones(expr_size, dtype=float)
+
+    return csr_matrix((data, index, indptr), shape=[expr_size, expr_size])
+
+
+def sum_coef(expr_shape, axis):
+
+    expr_shape = np.array(expr_shape)
+    expr_size = np.prod(expr_shape, dtype=np.int64)
+    expr_dim = len(expr_shape)
+
+    expr_index = np.arange(expr_size).reshape(expr_shape)
+
+    if axis is None:
+        axis = range(expr_dim)
+    elif isinstance(axis, int):
+        axis = axis,
+    new_axes = list(range(expr_dim))
+    for a in axis:
+        if a < 0:
+            a += expr_dim
+        new_axes.remove(a)
+    new_axes += axis
+
+    if new_axes == tuple(range(expr_dim)):
+        rows = 1
+        index = np.arange(expr_size, dtype=np.intp)
+    else:
+        dim = np.prod(expr_shape[list(axis)], dtype=np.int64)
+        ind_mat = np.transpose(expr_index, new_axes).reshape(-1, dim)
+        rows, cols = ind_mat.shape
+        index = ind_mat.flatten().astype(int)
+    #indptr = [col*i for i in range(rows+1)]
+    indptr = np.arange(rows + 1, dtype=np.intp) * cols
+    data = np.ones(expr_size, dtype=float)
+
+    return csr_matrix((data, index, indptr), shape=[rows, expr_size])
+
+
+def cumsum_coef(expr_shape, axis):
+
+    if axis is None:
+        expr_size = np.prod(np.array(expr_shape), dtype=np.int64)
+        ones = np.ones((expr_size, expr_size))
+        return csr_matrix(np.tril(ones))
+    else:
+        if axis < 0:
+            axis += len(expr_shape)
+        expr_shape = np.array(expr_shape)
+        expr_size = np.prod(expr_shape, dtype=np.int64)
+        expr_dim = len(expr_shape)
+
+        expr_index = np.arange(expr_size).reshape(expr_shape)
+
+        new_axes = [axis] + [a for a in range(expr_dim) if a!=axis]
+        iters = expr_shape[axis]
+        idx_mat = np.transpose(expr_index, new_axes).reshape(iters, -1)
+        
+        all_col_idx = []
+        all_row_idx = []
+        for i in range(iters):
+            mat = idx_mat[:i+1, :]
+            all_col_idx.append(mat.flatten())
+            all_row_idx.append(np.tile(mat[-1, :], i+1))
+
+        col_idx = np.concatenate(all_col_idx)
+        row_idx = np.concatenate(all_row_idx)
+
+        return csr_matrix((np.ones(len(col_idx)), (row_idx, col_idx)),
+                          shape=(expr_size, expr_size))
+
+
+def agg_shape(expr_shape, axis):
+
+    if axis is None:
+        shape = ()
+    else:
+        if isinstance(axis, int):
+            axis = axis,
+        ndim = len(expr_shape)
+        shape = tuple(dim for i, dim in enumerate(expr_shape)
+                      if i not in axis and i - ndim not in axis)
+
+        if len(axis) + len(shape) != ndim:
+            raise ValueError('Incorrect axes for the aggregation operation.')
+
+    return shape
+
+
+def matmul_shape(left_shape, right_shape):
+
+    mismatch_err = "matmul: Input operands have mismatched core dimensions."
+    dim_err = "matmul: Input operands must have at least one dimension."
+    if len(left_shape) == 0:
+        raise ValueError(dim_err)
+
+    left_shape = list(left_shape)
+    left_inner = left_shape.pop()
+    if len(right_shape) == 0:
+        raise ValueError(dim_err)
+    elif len(right_shape) == 1:
+        if left_inner != right_shape[0]:
+            raise ValueError(mismatch_err)
+        shape = tuple(left_shape)
+    else:
+        right_shape = list(right_shape)
+        if left_inner != right_shape[-2]:
+            raise ValueError(mismatch_err)
+        # right_shape[-2] = left_shape[-1] if len(left_shape) > 0 else 1
+        if len(left_shape) > 0:
+            right_shape[-2] = left_shape[-1]
+        else:
+            right_shape.pop(-2)
+        shape = np.broadcast_shapes(left_shape + right_shape[-1:], right_shape)
+
+    return shape
+
+
+@jit(nopython=True)
+def row_to_zero(values, indices, indptr, keep):
+
+    out_values = []
+    out_indices = []
+    out_indptr = [0]
+    nnz = 0
+    for i, is_keep in enumerate(keep):
+        if is_keep > 0:
+            out_values.extend(values[indptr[i]:indptr[i+1]])
+            out_indices.extend(indices[indptr[i]:indptr[i+1]])
+            nnz += indptr[i+1] - indptr[i]
+        out_indptr.append(nnz)
+
+    return out_values, out_indices, out_indptr
+
+
+@jit(nopython=True)
+def schur_index(n, m):
+
+    idx = np.zeros((n+m, n+m), dtype=np.int64)
+    idx[:n, :n] = np.arange(n*n).reshape((n, n))
+    idx_nm = np.arange(n*m).reshape((n, m))
+    idx[:n, n:] = n*n + idx_nm
+    idx[n:, :n] = n*n + idx_nm.T
+    idx[n:, n:] = n*(n+m) + np.arange(m*m).reshape((m, m))
+
+    return idx
+
+
+def is_sqmat(array):
+
+    if array.ndim != 2:
+        raise ValueError("The array must be 2-D.")
+    if array.shape[0] != array.shape[1]:
+        raise ValueError("The array must be a square matrix.")
+
+
+def is_speye(mat, nnz):
+
+    if mat.shape[0] == 0:
+        return False
+
+    cond1 = (mat.indptr[1:] - mat.indptr[:-1] <= 1).all()
+    cond2 = (mat.data == 1).all()
+    cond3 = nnz == len(set(mat.indices))
+
+    return cond1 and cond2 and cond3
+
+
+def scen_dict(events):
+
+    scens = {}
+    for event_idx, event in enumerate(events):
+        for s in event:
+            scens[s] = event_idx
+
+    return scens
+
+def comb_events(events1, events2):
+
+    event1_dict = scen_dict(events1)
+
+    combined = []
+    for event in events2:
+        groups = {}
+        for s in event:
+            event_idx = event1_dict[s]
+            if event_idx not in groups:
+                groups[event_idx] = {s}
+            else:
+                groups[event_idx].add(s)
+        combined.extend(groups.values())
+    
+    return combined
